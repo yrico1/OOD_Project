@@ -23,4 +23,4 @@ The demo checks out a book, queues a second member, returns the copy, then check
 
 A catalog title and a physical copy have different identifiers. A reservation queues for a title and is assigned a specific copy after a return. Only the holder can borrow that copy by its pickup deadline.
 
-This is a single-process demonstration using fixture data and a notification callback. Authentication, persistence, UI, catalog search, hold cancellation, and the scheduled hold-expiration job are not implemented. Checkout refuses a held copy after its pickup deadline; reassignment of expired holds is outside this demo.
+This is a single-process demonstration using fixture data and a notification callback. Authentication, persistence, UI, catalog search, and hold cancellation are not implemented. Holds remain available through their pickup deadline day and are expired and reassigned the next time a circulation or reservation operation runs on or after the following day.

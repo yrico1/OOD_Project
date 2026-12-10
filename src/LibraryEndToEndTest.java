@@ -12,7 +12,10 @@ public final class LibraryEndToEndTest {
         copyIdentityAndEligibility();
         overdueAndLoanHistory();
         holdDeadline();
-        System.out.println("PASS: 4 end-to-end scenarios");
+        borrowingDifferentCopyReleasesReadyHold();
+        sameTitleCannotBeBorrowedTwice();
+        holdExpiresAndReassigns();
+        System.out.println("PASS: 7 end-to-end scenarios");
     }
 
     private static void fifoCheckout() {
@@ -93,9 +96,55 @@ public final class LibraryEndToEndTest {
         lib.circulation.borrowItem("A", "one");
         var b = lib.reservations.reserveItem("B", "book");
         lib.circulation.returnItem("A", "one");
+        clock.advance(3);
+        lib.circulation.borrowItem("B", "one");
+        equal(HoldStatus.FULFILLED, b.status, "hold consumed on deadline day");
+    }
+
+    private static void borrowingDifferentCopyReleasesReadyHold() {
+        var clock = new TestClock();
+        var lib = fixture(clock, new ArrayList<>());
+        lib.addTitle("book", ItemType.BOOK);
+        lib.addCopy("book", "one");
+        lib.addCopy("book", "two");
+        lib.circulation.borrowItem("A", "one");
+        lib.circulation.borrowItem("C", "two");
+        var b = lib.reservations.reserveItem("B", "book");
+        lib.circulation.returnItem("A", "one");
+        lib.circulation.returnItem("C", "two");
+        equal(HoldStatus.READY, b.status, "one copy is held");
+        equal(CopyStatus.AVAILABLE, lib.copy("two").status, "returned copy has no waiting hold");
+
+        lib.circulation.borrowItem("B", "two");
+        equal(HoldStatus.FULFILLED, b.status, "reservation closes after borrowing another copy");
+        equal(CopyStatus.AVAILABLE, lib.copy("one").status, "held copy is released");
+    }
+
+    private static void sameTitleCannotBeBorrowedTwice() {
+        var clock = new TestClock();
+        var lib = fixture(clock, new ArrayList<>());
+        lib.addTitle("book", ItemType.BOOK);
+        lib.addCopy("book", "one");
+        lib.addCopy("book", "two");
+        lib.circulation.borrowItem("A", "one");
+        reject("already has this title", () -> lib.circulation.borrowItem("A", "two"));
+    }
+
+    private static void holdExpiresAndReassigns() {
+        var clock = new TestClock();
+        var lib = fixture(clock, new ArrayList<>());
+        lib.addTitle("book", ItemType.BOOK);
+        lib.addCopy("book", "one");
+        lib.circulation.borrowItem("A", "one");
+        var b = lib.reservations.reserveItem("B", "book");
+        var c = lib.reservations.reserveItem("C", "book");
+        lib.circulation.returnItem("A", "one");
+        equal(HoldStatus.READY, b.status, "first hold is assigned");
+        equal(HoldStatus.WAITING, c.status, "second hold remains waiting");
         clock.advance(4);
-        reject("not available to this member", () -> lib.circulation.borrowItem("B", "one"));
-        equal(HoldStatus.READY, b.status, "expiry job is outside the implementation scope");
+        lib.circulation.borrowItem("C", "one");
+        equal(HoldStatus.EXPIRED, b.status, "expired hold is closed");
+        equal(HoldStatus.FULFILLED, c.status, "copy is reassigned and consumed");
     }
 
     private static Library fixture(TestClock clock, List<String> notifications) {

@@ -10,7 +10,7 @@ public final class LibraryDemo {
     private LibraryDemo() {}
 
     public static void main(String[] args) {
-        var library = new Library(Clock.systemUTC(), (member, reservation) ->
+        var library = new Library(Clock.systemDefaultZone(), (member, reservation) ->
             System.out.printf("Notify %s: %s is ready until %s%n",
                 member.id, reservation.heldCopy.id, reservation.deadline));
         library.addMember("A");
@@ -31,7 +31,7 @@ public final class LibraryDemo {
 
 enum ItemType { BOOK, AUDIOBOOK, DVD }
 enum CopyStatus { AVAILABLE, ON_LOAN, ON_HOLD }
-enum HoldStatus { WAITING, READY, FULFILLED }
+enum HoldStatus { WAITING, READY, FULFILLED, EXPIRED }
 enum LoanStatus { ACTIVE, RETURNED, RETURNED_LATE }
 
 final class LibraryRuleException extends RuntimeException {
@@ -103,9 +103,18 @@ final class Reservation {
     }
 
     void fulfill() {
-        if (status != HoldStatus.READY) throw new IllegalStateException("Hold is not ready");
+        if (status != HoldStatus.READY && status != HoldStatus.WAITING) {
+            throw new IllegalStateException("Hold cannot be fulfilled");
+        }
         status = HoldStatus.FULFILLED;
         heldCopy = null;
+    }
+
+    void expire() {
+        if (status != HoldStatus.READY) throw new IllegalStateException("Hold is not ready");
+        status = HoldStatus.EXPIRED;
+        heldCopy = null;
+        deadline = null;
     }
 }
 
@@ -133,6 +142,22 @@ final class Member {
         }
         if (loans.stream().filter(loan -> loan.status() == LoanStatus.ACTIVE).count() >= 5) {
             throw new LibraryRuleException("Member already has five active loans");
+        }
+        if (loans.stream().anyMatch(loan ->
+            loan.status() == LoanStatus.ACTIVE && loan.copy.title == copy.title)) {
+            throw new LibraryRuleException("Member already has this title on loan");
+        }
+
+        for (var reservation : holds) {
+            if (reservation.title != copy.title) continue;
+            if (reservation.status == HoldStatus.READY) {
+                var heldCopy = reservation.heldCopy;
+                if (heldCopy == null || heldCopy == copy) continue;
+                reservation.fulfill();
+                copy.title.releaseCopy(heldCopy, today);
+            } else if (reservation.status == HoldStatus.WAITING) {
+                reservation.fulfill();
+            }
         }
         copy.checkAvailableFor(this, today);
         var loan = new Loan(this, copy, today, policy.dueDateFor(copy, today));
@@ -212,6 +237,10 @@ final class CatalogItem {
         this.type = type;
     }
 
+    void addCopy(ItemCopy copy) {
+        copies.add(copy);
+    }
+
     Reservation reserve(Member member, LocalDate today) {
         if (copies.isEmpty() || copies.stream().anyMatch(c -> c.status == CopyStatus.AVAILABLE)) {
             throw new LibraryRuleException("Title must have copies and none may be available");
@@ -233,6 +262,22 @@ final class CatalogItem {
         }
         return next;
     }
+
+    void expireHolds(LocalDate today, List<Reservation> reassigned) {
+        for (var copy : copies) {
+            if (copy.status != CopyStatus.ON_HOLD) continue;
+            var hold = copy.hold;
+            if (hold != null && hold.status == HoldStatus.READY &&
+                today.isAfter(hold.deadline)) {
+                hold.expire();
+                copy.makeAvailable();
+                var next = releaseCopy(copy, today);
+                if (next != null) {
+                    reassigned.add(next);
+                }
+            }
+        }
+    }
 }
 
 @FunctionalInterface
@@ -251,13 +296,20 @@ final class CirculationController {
     }
 
     Loan borrowItem(String memberId, String copyId) {
-        return library.member(memberId).borrow(library.copy(copyId), library.today(), policy);
+        var today = library.today();
+        for (var next : library.expireHolds(today)) {
+            notifications.holdReady(next.member, next);
+        }
+        return library.member(memberId).borrow(library.copy(copyId), today, policy);
     }
 
     Loan returnItem(String memberId, String copyId) {
         var member = library.member(memberId);
         var copy = library.copy(copyId);
         var today = library.today();
+        for (var next : library.expireHolds(today)) {
+            notifications.holdReady(next.member, next);
+        }
         var loan = copy.checkIn(member, today);
         var next = copy.title.releaseCopy(copy, today);
         if (next != null) notifications.holdReady(next.member, next);
@@ -267,11 +319,19 @@ final class CirculationController {
 
 final class ReservationController {
     private final Library library;
+    private final NotificationService notifications;
 
-    ReservationController(Library library) { this.library = library; }
+    ReservationController(Library library, NotificationService notifications) {
+        this.library = library;
+        this.notifications = notifications;
+    }
 
     Reservation reserveItem(String memberId, String titleId) {
-        return library.title(titleId).reserve(library.member(memberId), library.today());
+        var today = library.today();
+        for (var next : library.expireHolds(today)) {
+            notifications.holdReady(next.member, next);
+        }
+        return library.title(titleId).reserve(library.member(memberId), today);
     }
 }
 
@@ -286,7 +346,7 @@ final class Library {
     Library(Clock clock, NotificationService notifications) {
         this.clock = Objects.requireNonNull(clock);
         circulation = new CirculationController(this, Objects.requireNonNull(notifications));
-        reservations = new ReservationController(this);
+        reservations = new ReservationController(this, Objects.requireNonNull(notifications));
     }
 
     LocalDate today() { return LocalDate.now(clock); }
@@ -301,7 +361,15 @@ final class Library {
         var title = title(titleId);
         var copy = new ItemCopy(copyId, title);
         insert(copies, copyId, copy);
-        title.copies.add(copy);
+        title.addCopy(copy);
+    }
+
+    List<Reservation> expireHolds(LocalDate today) {
+        var reassigned = new ArrayList<Reservation>();
+        for (var title : titles.values()) {
+            title.expireHolds(today, reassigned);
+        }
+        return reassigned;
     }
 
     private static <T> T lookup(Map<String, T> entries, String id, String kind) {
